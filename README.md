@@ -32,14 +32,16 @@ A DIY touchscreen macro deck ("YellowDeck") built from a $10 **ESP32-2432S028R "
 
 ## Hardware
 
-Just one board: the ESP32-2432S028R (search "Cheap Yellow Display" or "CYD"). ILI9341 TFT + XPT2046 resistive touch, connected to the PC over its USB port (which is also power and the serial link).
+Just one board: the ESP32-2432S028R (search "Cheap Yellow Display" or "CYD"). 240×320 TFT + XPT2046 resistive touch, connected to the PC over its USB port (which is also power and the serial link). Older boards use an ILI9341 controller, newer ones an ST7789 — both are supported, see [the panel variant note](#if-the-screen-draws-sideways-the-st7789-panel-variant).
 
 ## Repo layout
 
 ```
 yellowdeck/yellowdeck.ino         Firmware: buttons, icons, touch, serial protocol
 cyd_touchcal/cyd_touchcal.ino      One-shot touch calibration sketch
-TFT_eSPI_Setup_CYD.h               TFT_eSPI pin/driver setup for the CYD
+TFT_eSPI_Setup_CYD.h               TFT_eSPI pin/driver setup for the CYD (ILI9341)
+TFT_eSPI_Setup_CYD_ST7789.h        Same, for the newer ST7789 panel variant
+build.sh                           Build/upload for either panel, via compiler flags
 yellowdeck_bridge.py               PC bridge: serial listener + config pusher
 yellowdeck_config.json             All button definitions and actions
 requirements.txt                   Python deps (pyserial; winrt on Windows)
@@ -75,6 +77,30 @@ arduino-cli upload  --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 yellowdeck
 If the upload can't enter the bootloader: hold **BOOT**, tap **RST**, release **BOOT**, retry.
 
 On Linux you need to be in the `dialout` group for `/dev/ttyUSB0` (`sudo usermod -aG dialout $USER`, then log out/in).
+
+#### If the screen draws sideways: the ST7789 panel variant
+
+Newer CYD boards ship an **ST7789** controller instead of the original ILI9341. Driving one
+with `ILI9341_DRIVER` renders the UI rotated into landscape with a band of unused space on one
+side. Two further settings differ on these panels: TFT_eSPI's ST7789 init issues `INVON`
+unconditionally (so the background comes out white and white text comes out black), and it
+defaults this driver to RGB order (so red draws blue and yellow draws cyan).
+
+`build.sh` selects the right combination via compiler flags, which leaves your TFT_eSPI library
+untouched — handy if you own one board of each kind:
+
+```bash
+./build.sh st7789  /dev/ttyUSB0     # newer boards
+./build.sh ili9341 /dev/ttyUSB0     # original boards
+./build.sh st7789                   # compile only
+```
+
+Prefer the Arduino IDE? Copy `TFT_eSPI_Setup_CYD_ST7789.h` into `User_Setups/` and include that
+from `User_Setup_Select.h` instead of `TFT_eSPI_Setup_CYD.h`.
+
+Note that reading the controller ID is *not* a reliable test: these panels leave display MISO
+unreadable, so command `0xD3` returns zeros or repeated bytes rather than the ILI9341's
+`0x00 0x00 0x93 0x41`. Judge by what the screen actually does.
 
 ### 3. Run the bridge
 
