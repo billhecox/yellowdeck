@@ -32,14 +32,16 @@ A DIY touchscreen macro deck ("YellowDeck") built from a $10 **ESP32-2432S028R "
 
 ## Hardware
 
-Just one board: the ESP32-2432S028R (search "Cheap Yellow Display" or "CYD"). ILI9341 TFT + XPT2046 resistive touch, connected to the PC over its USB port (which is also power and the serial link).
+Just one board: the ESP32-2432S028R (search "Cheap Yellow Display" or "CYD"). 240×320 TFT + XPT2046 resistive touch, connected to the PC over its USB port (which is also power and the serial link). Older boards use an ILI9341 controller, newer ones an ST7789 — both are supported, see [the panel variant note](#if-the-screen-draws-sideways-the-st7789-panel-variant).
 
 ## Repo layout
 
 ```
 yellowdeck/yellowdeck.ino         Firmware: buttons, icons, touch, serial protocol
 cyd_touchcal/cyd_touchcal.ino      One-shot touch calibration sketch
-TFT_eSPI_Setup_CYD.h               TFT_eSPI pin/driver setup for the CYD
+TFT_eSPI_Setup_CYD.h               TFT_eSPI pin/driver setup for the CYD (ILI9341)
+TFT_eSPI_Setup_CYD_ST7789.h        Same, for the newer ST7789 panel variant
+build.sh                           Build/upload for either panel, via compiler flags
 yellowdeck_bridge.py               PC bridge: serial listener + config pusher
 yellowdeck_config.json             All button definitions and actions
 requirements.txt                   Python deps (pyserial; winrt on Windows)
@@ -76,6 +78,30 @@ If the upload can't enter the bootloader: hold **BOOT**, tap **RST**, release **
 
 On Linux you need to be in the `dialout` group for `/dev/ttyUSB0` (`sudo usermod -aG dialout $USER`, then log out/in).
 
+#### If the screen draws sideways: the ST7789 panel variant
+
+Newer CYD boards ship an **ST7789** controller instead of the original ILI9341. Driving one
+with `ILI9341_DRIVER` renders the UI rotated into landscape with a band of unused space on one
+side. Two further settings differ on these panels: TFT_eSPI's ST7789 init issues `INVON`
+unconditionally (so the background comes out white and white text comes out black), and it
+defaults this driver to RGB order (so red draws blue and yellow draws cyan).
+
+`build.sh` selects the right combination via compiler flags, which leaves your TFT_eSPI library
+untouched — handy if you own one board of each kind:
+
+```bash
+./build.sh st7789  /dev/ttyUSB0     # newer boards
+./build.sh ili9341 /dev/ttyUSB0     # original boards
+./build.sh st7789                   # compile only
+```
+
+Prefer the Arduino IDE? Copy `TFT_eSPI_Setup_CYD_ST7789.h` into `User_Setups/` and include that
+from `User_Setup_Select.h` instead of `TFT_eSPI_Setup_CYD.h`.
+
+Note that reading the controller ID is *not* a reliable test: these panels leave display MISO
+unreadable, so command `0xD3` returns zeros or repeated bytes rather than the ILI9341's
+`0x00 0x00 0x93 0x41`. Judge by what the screen actually does.
+
 ### 3. Run the bridge
 
 Linux/macOS:
@@ -84,6 +110,19 @@ Linux/macOS:
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python yellowdeck_bridge.py
+```
+
+Or use the `yellowdeck-ctl` wrapper, which finds the venv and the config for you.
+Symlink it onto your PATH once (`ln -s "$PWD/yellowdeck-ctl" ~/.local/bin/yellowdeck`)
+and it works from any directory:
+
+```bash
+yellowdeck start      # run in the background, logging to $XDG_RUNTIME_DIR/yellowdeck.log
+yellowdeck status     # running? on which port? last few log lines
+yellowdeck log        # follow the log
+yellowdeck stop       # stop it
+yellowdeck restart    # e.g. after reflashing, which takes the serial port
+yellowdeck run        # foreground instead, Ctrl+C to quit
 ```
 
 Windows (PowerShell; install the [CH340 driver](https://www.wch-ic.com/downloads/CH341SER_ZIP.html) first if the board doesn't show up as a COM port):
@@ -134,8 +173,64 @@ Everything is in `yellowdeck_config.json`. Each button (IDs `0`–`9`, left-to-r
 | `type` | `media` or `launch`. |
 | `action` | For `media`: `play_pause`, `next`, `previous`, `volume_up`, `volume_down`, `mute`. |
 | `command` | For `launch`: any shell command, run detached from the bridge. Commands go to the platform shell, so use OS-appropriate ones (e.g. `xdg-open …` on Linux, `start …` on Windows). |
+| `led` | Optional. What the RGB LED on the back should do when this button is pressed — see below. Omit it and the button leaves the LED alone. |
 
 Top-level keys: `port` and `baud` (leave at `115200`). `"port": "auto"` picks the first USB-serial adapter it finds; if you have several, set it explicitly — `"COM3"` on Windows, `"/dev/ttyUSB0"` on Linux. If the config file doesn't exist, the bridge creates a starter one (with OS-appropriate commands) next to itself on first run.
+
+### The `led` attribute
+
+The CYD has a small RGB LED on the back of the board. Any button can set it on press:
+
+```json
+"0": { "label": "Play", "icon": "play", "color": "22CC44",
+       "type": "media", "action": "play_pause", "led": "22CC44" },
+
+"8": { "label": "Music", "icon": "music", "color": "FF1493",
+       "type": "launch", "command": "xdg-open https://music.youtube.com",
+       "led": "all" },
+
+"9": { "label": "Lock", "icon": "lock", "color": "FFEE00",
+       "type": "launch", "command": "loginctl lock-session", "led": "off" }
+```
+
+| Value | Effect |
+|---|---|
+| `"rrggbb"` | Solid colour (`#` optional) |
+| `"all"` | Cycles continuously through the spectrum until something changes it |
+| `"off"` | LED off |
+
+The long form spells out the colour and the on/off state separately, if that reads better:
+
+```json
+"led": { "color": "FF3311", "state": "on" }
+"led": { "state": "off" }
+```
+
+Both forms mean the same thing; `state` defaults to `on`, and `"state": "off"` wins over any colour. A malformed `led` is reported by name at load time and the old config is kept, same as any other config error.
+
+**A note on `"all"`:** this lights one channel at a time — red, off, green, off, blue, off, repeat (120 ms lit, 60 ms gap; tune `LED_CHASE_ON_MS` / `LED_CHASE_GAP_MS` in the firmware). Be aware that the CYD's LED is a *single* RGB package rather than several separate LEDs, so the sequence reads as one point of light changing colour, not as motion around a circle.
+
+### Following the player: `led_now_playing`
+
+A button's `led` is a fixed instruction, so a toggle like Play/Pause would set the same LED on
+every press. To make the LED *reflect what the player is doing*, map the states instead — this
+is a top-level key, not part of a button:
+
+```json
+"led_now_playing": { "play": "all", "pause": "22CC44", "stop": "off" }
+```
+
+Values are the same ones `led` takes. Any state you leave out is simply not acted on, so
+`{"play": "all", "pause": "off"}` is fine.
+
+This deliberately does **not** track a toggle. The bridge polls the real player state (~2 s,
+the same poll that feeds the header), so the LED can't drift out of sync — it stays right when
+you pause from the keyboard, from the browser, or from another machine. Pressing a transport
+button also forces an immediate re-poll, so the LED reacts in well under a second rather than
+waiting for the next tick.
+
+Both mechanisms can coexist. The LED is only re-sent when the play/pause/stop state actually
+*changes*, so a button's own `led` override stands until the player genuinely changes state.
 
 **Save the file and the deck updates live** — the bridge watches the file's mtime (~1 s) and re-pushes the layout. No restart, no reflash.
 
@@ -201,6 +296,7 @@ Plain text lines at 115200 baud, so you can drive the deck from anything (or deb
 | device → PC | `OK:CFG <id>` / `ERR:<msg>` | Config line accepted / rejected |
 | PC → device | `CFG:<id>:<icon>:<label>:<rrggbb>` | Set one button's icon, label, color; redraws immediately |
 | PC → device | `NOW:<state>:<title>:<artist>` | Update the header; `<state>` is `play`/`pause`/`stop` |
+| PC → device | `LED:<rrggbb>` / `LED:spin` / `LED:off` | Set the back RGB LED. `spin` is the wire form of the config's `"all"` |
 | PC → device | `PING` | Ask the device to re-announce `YELLOWDECK READY` |
 
 ## Touch calibration
