@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Start/stop the YellowDeck bridge without remembering paths.
+#
+#   yellowdeck start     run the bridge in the background
+#   yellowdeck stop      stop it
+#   yellowdeck restart   stop, then start
+#   yellowdeck status    is it running, and on which port
+#   yellowdeck log       follow the log (Ctrl+C to stop watching)
+#   yellowdeck run       run in the foreground instead (Ctrl+C to quit)
+#
+# Symlinked onto PATH as "yellowdeck", so it works from any directory.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PY="$REPO/.venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+PIDFILE="$RUN/yellowdeck.pid"
+LOGFILE="$RUN/yellowdeck.log"
+
+running() {  # echoes the pid if the bridge is alive
+  [ -f "$PIDFILE" ] || return 1
+  local pid; pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { rm -f "$PIDFILE"; return 1; }
+  echo "$pid"
+}
+
+start() {
+  if pid="$(running)"; then echo "already running (pid $pid)"; return 0; fi
+  [ -x "$PY" ] || { echo "no python found; create the venv (see README)" >&2; exit 1; }
+  # -u so the log updates live instead of sitting in a block buffer.
+  nohup "$PY" -u "$REPO/yellowdeck_bridge.py" >"$LOGFILE" 2>&1 &
+  echo $! > "$PIDFILE"
+  sleep 1
+  if pid="$(running)"; then
+    echo "started (pid $pid), logging to $LOGFILE"
+  else
+    echo "failed to start:" >&2; tail -n 15 "$LOGFILE" >&2; exit 1
+  fi
+}
+
+stop() {
+  if ! pid="$(running)"; then echo "not running"; return 0; fi
+  kill "$pid"
+  for _ in $(seq 20); do running >/dev/null || { echo "stopped"; return 0; }; sleep 0.2; done
+  kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  echo "stopped (forced)"
+}
+
+case "${1:-status}" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; start ;;
+  run)     exec "$PY" -u "$REPO/yellowdeck_bridge.py" ;;
+  log)     tail -n 30 -f "$LOGFILE" ;;
+  status)
+    if pid="$(running)"; then
+      port="$(ls -l /proc/"$pid"/fd 2>/dev/null | grep -o '/dev/tty[A-Z]*[0-9]*' | head -1)"
+      echo "running (pid $pid)${port:+ on $port}"
+      tail -n 5 "$LOGFILE" 2>/dev/null | sed 's/^/  /'
+    else
+      echo "not running"
+    fi ;;
+  *) echo "usage: yellowdeck {start|stop|restart|status|run|log}" >&2; exit 1 ;;
+esac

@@ -112,6 +112,19 @@ python3 -m venv .venv
 .venv/bin/python yellowdeck_bridge.py
 ```
 
+Or use the `yellowdeck-ctl` wrapper, which finds the venv and the config for you.
+Symlink it onto your PATH once (`ln -s "$PWD/yellowdeck-ctl" ~/.local/bin/yellowdeck`)
+and it works from any directory:
+
+```bash
+yellowdeck start      # run in the background, logging to $XDG_RUNTIME_DIR/yellowdeck.log
+yellowdeck status     # running? on which port? last few log lines
+yellowdeck log        # follow the log
+yellowdeck stop       # stop it
+yellowdeck restart    # e.g. after reflashing, which takes the serial port
+yellowdeck run        # foreground instead, Ctrl+C to quit
+```
+
 Windows (PowerShell; install the [CH340 driver](https://www.wch-ic.com/downloads/CH341SER_ZIP.html) first if the board doesn't show up as a COM port):
 
 ```powershell
