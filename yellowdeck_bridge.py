@@ -92,6 +92,23 @@ def load_config():
             raise ValueError(f"button id {bid!r} is not a number")
         if not isinstance(entry, dict):
             raise ValueError(f"button {bid} must be an object")
+        try:
+            led_command(entry)
+        except ValueError as e:
+            raise ValueError(f"button {bid}: {e}") from None
+    mapping = cfg.get("led_now_playing")
+    if mapping is not None:
+        if not isinstance(mapping, dict):
+            raise ValueError('"led_now_playing" must be an object')
+        for state, value in mapping.items():
+            if state not in ("play", "pause", "stop"):
+                raise ValueError(
+                    f'"led_now_playing" key {state!r} must be play, pause or stop'
+                )
+            try:
+                led_command({"led": value})
+            except ValueError as e:
+                raise ValueError(f'"led_now_playing" {state}: {e}') from None
     return cfg
 
 
@@ -121,6 +138,94 @@ def run_detached(command):
         stderr=subprocess.DEVNULL,
         **kwargs,
     )
+
+
+def led_command(entry):
+    """Map a button's optional "led" attribute to a LED: wire command.
+
+    Accepted forms, all equivalent to the two things you can say -- a colour,
+    and on/off:
+
+        "led": "22CC44"                             solid colour
+        "led": "off"                                LED off
+        "led": "all"                                cycle through colours
+        "led": {"color": "22CC44", "state": "on"}
+        "led": {"color": "all"}                     "state" defaults to on
+        "led": {"state": "off"}
+
+    Returns the payload for a "LED:<payload>" line, or None if this button
+    doesn't touch the LED. Raises ValueError on a malformed attribute.
+    """
+    led = entry.get("led")
+    if led is None:
+        return None
+
+    if isinstance(led, str):
+        color, state = led, "on"
+    elif isinstance(led, dict):
+        color = led.get("color", "")
+        state = led.get("state", "on")
+    else:
+        raise ValueError('"led" must be a string or an object')
+
+    if not isinstance(state, str) or state.lower() not in ("on", "off"):
+        raise ValueError('"led" state must be "on" or "off"')
+    if not isinstance(color, str):
+        raise ValueError('"led" color must be a string')
+
+    color = color.lstrip("#").strip()
+    # A bare "off" as the colour is the same as state off, so people can write
+    # whichever reads better at the call site.
+    if state.lower() == "off" or color.lower() == "off":
+        return "off"
+    if color.lower() == "all":
+        return "spin"
+    if len(color) != 6 or any(c not in "0123456789abcdefABCDEF" for c in color):
+        raise ValueError(
+            f'"led" color {color!r} must be rrggbb, "all", or "off"'
+        )
+    return color
+
+
+def led_for_state(config, state):
+    """LED payload for a player state, or None if that state isn't mapped.
+
+    Driven by the top-level "led_now_playing" map, e.g.
+
+        "led_now_playing": {"play": "all", "pause": "22CC44", "stop": "off"}
+
+    The values are exactly the ones a button's "led" takes.
+    """
+    mapping = config.get("led_now_playing")
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(state)
+    if value is None:
+        return None
+    return led_command({"led": value})
+
+
+def push_now(ser, config, prev_now, prev_led):
+    """Poll the player; push header and LED changes. Returns the new state.
+
+    The LED is re-sent only when the play/pause/stop state actually changes,
+    not on every track change -- and never on a poll that just confirms what
+    is already showing. That is what lets a button's own "led" override stand
+    until the player genuinely changes state.
+    """
+    n = now_playing()
+    if n is None:
+        return prev_now, prev_led
+    if n != prev_now:
+        ser.write(f"NOW:{n[0]}:{n[1]}:{n[2]}\n".encode())
+    led = prev_led
+    if n[0] != prev_led:
+        payload = led_for_state(config, n[0])
+        if payload is not None:
+            print(f"  player {n[0]}: led {payload}")
+            ser.write(f"LED:{payload}\n".encode())
+            led = n[0]
+    return n, led
 
 
 def push_config(ser, config):
@@ -336,11 +441,24 @@ def volume(action):
     run_detached(cmd[action])
 
 
-def handle(button_id, config):
+def handle(button_id, config, ser=None):
     entry = config.get("buttons", {}).get(str(button_id))
     if not entry:
         print(f"  button {button_id}: no mapping")
         return
+
+    # Set the LED first so it reacts instantly -- launch commands and the
+    # volume helpers can block for a moment.
+    if ser is not None:
+        try:
+            payload = led_command(entry)
+        except ValueError as e:
+            print(f"  button {button_id}: bad led attribute ({e})")
+        else:
+            if payload is not None:
+                print(f"  button {button_id}: led {payload}")
+                ser.write(f"LED:{payload}\n".encode())
+
     kind = entry.get("type")
     if kind == "media":
         action = entry.get("action")
@@ -373,6 +491,7 @@ def session(ser, config):
     pending = mtime
     last_check = time.time()
     now = None
+    led_state = None  # play/pause/stop last reflected on the LED
     last_now = 0.0
     while True:
         line = ser.readline().decode(errors="replace").strip()
@@ -380,10 +499,7 @@ def session(ser, config):
         # Push now-playing state to the header when it changes (~2 s poll).
         if time.time() - last_now >= 2:
             last_now = time.time()
-            n = now_playing()
-            if n is not None and n != now:
-                now = n
-                ser.write(f"NOW:{n[0]}:{n[1]}:{n[2]}\n".encode())
+            now, led_state = push_now(ser, config, now, led_state)
 
         # Hot-reload the config file when it changes (checked ~1/s, riding
         # on the 1s serial read timeout). Editors with autosave write partial
@@ -409,7 +525,14 @@ def session(ser, config):
             continue
         if line.startswith("BTN:"):
             try:
-                handle(int(line[4:]), config)
+                bid = int(line[4:])
+                handle(bid, config, ser)
+                entry = config.get("buttons", {}).get(str(bid), {})
+                if entry.get("action") in ("play_pause", "next", "previous"):
+                    # Don't wait up to 2 s for the poll to notice the change.
+                    time.sleep(0.4)
+                    now, led_state = push_now(ser, config, now, led_state)
+                    last_now = time.time()
             except ValueError:
                 print(f"  bad button line: {line!r}")
         elif line.startswith("YELLOWDECK READY"):
@@ -417,6 +540,7 @@ def session(ser, config):
             print(f"[cyd] {line}")
             push_config(ser, config)
             now = None  # header is back to defaults too; re-send on next poll
+            led_state = None  # LED is dark again after a reboot; re-assert it
         else:
             print(f"[cyd] {line}")
 

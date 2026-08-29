@@ -160,8 +160,64 @@ Everything is in `yellowdeck_config.json`. Each button (IDs `0`–`9`, left-to-r
 | `type` | `media` or `launch`. |
 | `action` | For `media`: `play_pause`, `next`, `previous`, `volume_up`, `volume_down`, `mute`. |
 | `command` | For `launch`: any shell command, run detached from the bridge. Commands go to the platform shell, so use OS-appropriate ones (e.g. `xdg-open …` on Linux, `start …` on Windows). |
+| `led` | Optional. What the RGB LED on the back should do when this button is pressed — see below. Omit it and the button leaves the LED alone. |
 
 Top-level keys: `port` and `baud` (leave at `115200`). `"port": "auto"` picks the first USB-serial adapter it finds; if you have several, set it explicitly — `"COM3"` on Windows, `"/dev/ttyUSB0"` on Linux. If the config file doesn't exist, the bridge creates a starter one (with OS-appropriate commands) next to itself on first run.
+
+### The `led` attribute
+
+The CYD has a small RGB LED on the back of the board. Any button can set it on press:
+
+```json
+"0": { "label": "Play", "icon": "play", "color": "22CC44",
+       "type": "media", "action": "play_pause", "led": "22CC44" },
+
+"8": { "label": "Music", "icon": "music", "color": "FF1493",
+       "type": "launch", "command": "xdg-open https://music.youtube.com",
+       "led": "all" },
+
+"9": { "label": "Lock", "icon": "lock", "color": "FFEE00",
+       "type": "launch", "command": "loginctl lock-session", "led": "off" }
+```
+
+| Value | Effect |
+|---|---|
+| `"rrggbb"` | Solid colour (`#` optional) |
+| `"all"` | Cycles continuously through the spectrum until something changes it |
+| `"off"` | LED off |
+
+The long form spells out the colour and the on/off state separately, if that reads better:
+
+```json
+"led": { "color": "FF3311", "state": "on" }
+"led": { "state": "off" }
+```
+
+Both forms mean the same thing; `state` defaults to `on`, and `"state": "off"` wins over any colour. A malformed `led` is reported by name at load time and the old config is kept, same as any other config error.
+
+**A note on `"all"`:** this lights one channel at a time — red, off, green, off, blue, off, repeat (120 ms lit, 60 ms gap; tune `LED_CHASE_ON_MS` / `LED_CHASE_GAP_MS` in the firmware). Be aware that the CYD's LED is a *single* RGB package rather than several separate LEDs, so the sequence reads as one point of light changing colour, not as motion around a circle.
+
+### Following the player: `led_now_playing`
+
+A button's `led` is a fixed instruction, so a toggle like Play/Pause would set the same LED on
+every press. To make the LED *reflect what the player is doing*, map the states instead — this
+is a top-level key, not part of a button:
+
+```json
+"led_now_playing": { "play": "all", "pause": "22CC44", "stop": "off" }
+```
+
+Values are the same ones `led` takes. Any state you leave out is simply not acted on, so
+`{"play": "all", "pause": "off"}` is fine.
+
+This deliberately does **not** track a toggle. The bridge polls the real player state (~2 s,
+the same poll that feeds the header), so the LED can't drift out of sync — it stays right when
+you pause from the keyboard, from the browser, or from another machine. Pressing a transport
+button also forces an immediate re-poll, so the LED reacts in well under a second rather than
+waiting for the next tick.
+
+Both mechanisms can coexist. The LED is only re-sent when the play/pause/stop state actually
+*changes*, so a button's own `led` override stands until the player genuinely changes state.
 
 **Save the file and the deck updates live** — the bridge watches the file's mtime (~1 s) and re-pushes the layout. No restart, no reflash.
 
@@ -227,6 +283,7 @@ Plain text lines at 115200 baud, so you can drive the deck from anything (or deb
 | device → PC | `OK:CFG <id>` / `ERR:<msg>` | Config line accepted / rejected |
 | PC → device | `CFG:<id>:<icon>:<label>:<rrggbb>` | Set one button's icon, label, color; redraws immediately |
 | PC → device | `NOW:<state>:<title>:<artist>` | Update the header; `<state>` is `play`/`pause`/`stop` |
+| PC → device | `LED:<rrggbb>` / `LED:spin` / `LED:off` | Set the back RGB LED. `spin` is the wire form of the config's `"all"` |
 | PC → device | `PING` | Ask the device to re-announce `YELLOWDECK READY` |
 
 ## Touch calibration

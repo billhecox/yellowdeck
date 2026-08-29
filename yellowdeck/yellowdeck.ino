@@ -9,6 +9,8 @@
 // e.g. CFG:0:play:Play:22CC44
 // The header shows player status/track info pushed by the bridge:
 //   NOW:<play|pause|stop>:<title>:<artist>\n
+// The RGB LED on the back of the board is driven by the bridge too:
+//   LED:off | LED:spin | LED:<rrggbb>\n
 // The bridge pushes the layout from yellowdeck_config.json on connect and
 // whenever the file changes.
 //
@@ -26,6 +28,18 @@
 #define XPT2046_MISO 39
 #define XPT2046_CLK 25
 #define XPT2046_CS 33
+
+// ---- RGB LED on the back of the board (fixed by the CYD board layout) ----
+// This is ONE common-anode RGB LED, not a ring: the three pins are the red,
+// green and blue channels of a single package. Common anode means the pin
+// sinks current, so the PWM duty is inverted -- see ledWrite().
+#define LED_R 4
+#define LED_G 16
+#define LED_B 17
+#define LED_PWM_FREQ 5000
+#define LED_PWM_BITS 8
+#define LED_CHASE_ON_MS 400   // how long each channel stays lit
+#define LED_CHASE_GAP_MS 150  // dark gap between channels
 
 // ---- Touch calibration (measured on this panel with cyd_touchcal) ----
 // Raw p.x maps to screen Y (direct); raw p.y maps to screen X (inverted).
@@ -98,6 +112,12 @@ Button buttons[NUM_BUTTONS] = {
 char nowState = 's'; // 'p' playing, 'a' paused, 's' stopped/none
 char nowTitle[NOW_MAX + 1] = "";
 char nowArtist[NOW_MAX + 1] = "";
+
+// RGB LED state. LED_SPIN walks the channels in loop(); the others are static.
+enum LedMode { LED_OFF, LED_SOLID, LED_SPIN };
+LedMode ledMode = LED_OFF;
+uint8_t ledPhase = 0;         // 0,2,4 = a channel lit; 1,3,5 = the gap after it
+unsigned long ledLastStep = 0;
 
 TFT_eSPI tft = TFT_eSPI();
 SPIClass touchSpi(HSPI); // TFT_eSPI owns VSPI; touch gets its own bus
@@ -409,9 +429,62 @@ void handleNow(char *args) {
   Serial.println("OK:NOW");
 }
 
+// Common anode: the channel lights when the pin is pulled low, so full
+// brightness is duty 0. Callers pass normal 0-255 "how bright" values.
+void ledWrite(uint8_t r, uint8_t g, uint8_t b) {
+  ledcWrite(LED_R, 255 - r);
+  ledcWrite(LED_G, 255 - g);
+  ledcWrite(LED_B, 255 - b);
+}
+
+// Chase: light one channel, blank it, move to the next, wrap. Non-blocking --
+// loop() already ticks every ~20 ms, which sets the animation's resolution.
+void ledUpdate() {
+  if (ledMode != LED_SPIN) return;
+  bool lit = (ledPhase % 2) == 0;
+  unsigned long step = lit ? LED_CHASE_ON_MS : LED_CHASE_GAP_MS;
+  if (millis() - ledLastStep < step) return;
+  ledLastStep = millis();
+  ledPhase = (ledPhase + 1) % 6;
+  switch (ledPhase) {
+    case 0: ledWrite(255, 0, 0); break;  // red
+    case 2: ledWrite(0, 255, 0); break;  // green
+    case 4: ledWrite(0, 0, 255); break;  // blue
+    default: ledWrite(0, 0, 0); break;   // gap between channels
+  }
+}
+
+// LED:off | LED:spin | LED:<rrggbb>
+void handleLed(char *args) {
+  if (strcasecmp(args, "off") == 0) {
+    ledMode = LED_OFF;
+    ledWrite(0, 0, 0);
+  } else if (strcasecmp(args, "spin") == 0) {
+    ledMode = LED_SPIN;
+    ledPhase = 5;     // so the next tick advances to phase 0, red
+    ledLastStep = 0;  // step on the next tick
+  } else {
+    if (strlen(args) != 6) {
+      Serial.println("ERR:LED takes off, spin, or rrggbb");
+      return;
+    }
+    for (int i = 0; i < 6; i++) {
+      if (!isxdigit((unsigned char)args[i])) {
+        Serial.println("ERR:LED colour must be 6 hex digits");
+        return;
+      }
+    }
+    long v = strtol(args, nullptr, 16);
+    ledMode = LED_SOLID;
+    ledWrite((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+  }
+  Serial.printf("OK:LED %s\n", args);
+}
+
 void handleLine(char *line) {
   if (strncmp(line, "CFG:", 4) == 0) handleCfg(line + 4);
   else if (strncmp(line, "NOW:", 4) == 0) handleNow(line + 4);
+  else if (strncmp(line, "LED:", 4) == 0) handleLed(line + 4);
   else if (strcmp(line, "PING") == 0) Serial.println("YELLOWDECK READY 10");
 }
 
@@ -438,6 +511,11 @@ void setup() {
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
 
+  ledcAttach(LED_R, LED_PWM_FREQ, LED_PWM_BITS);
+  ledcAttach(LED_G, LED_PWM_FREQ, LED_PWM_BITS);
+  ledcAttach(LED_B, LED_PWM_FREQ, LED_PWM_BITS);
+  ledWrite(0, 0, 0);
+
   touchSpi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
   ts.begin(touchSpi);
   ts.setRotation(1); // raw passthrough; mapping handled in readTouch()
@@ -454,6 +532,7 @@ void setup() {
 
 void loop() {
   pollSerial();
+  ledUpdate();
 
   int x, y;
   bool touched = readTouch(x, y);
